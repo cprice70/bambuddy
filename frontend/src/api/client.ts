@@ -67,6 +67,29 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
+// A tab keeps the token it loaded with in sessionStorage, while Remember Me
+// shares one token between tabs in localStorage. When this tab's token is
+// rejected, another tab may have signed in again since: that newer token is
+// taken over instead of being removed with this tab's own. Returns whether a
+// token other than the rejected one is now current.
+function adoptNewerToken(rejected: string): boolean {
+  if (authToken && authToken !== rejected) return true; // a parallel request already did
+  let persisted: string | null;
+  try {
+    persisted = localStorage.getItem('auth_token');
+  } catch {
+    return false;
+  }
+  if (!persisted || persisted === rejected) return false;
+  authToken = persisted;
+  try {
+    sessionStorage.setItem('auth_token', persisted);
+  } catch (err) {
+    console.warn('adoptNewerToken: sessionStorage unavailable, token kept in-memory only', err);
+  }
+  return true;
+}
+
 // Query-param tokens for <img>/<video> src URLs, which can't carry an
 // Authorization header. There are two, and which one a URL takes is decided
 // by what the URL points at, not by convenience:
@@ -157,8 +180,9 @@ async function request<T>(
   };
 
   // Add auth token if available
-  if (authToken) {
-    headers['Authorization'] = `Bearer ${authToken}`;
+  const sentToken = authToken;
+  if (sentToken) {
+    headers['Authorization'] = `Bearer ${sentToken}`;
   }
 
   const response = await fetch(`${API_BASE}${endpoint}`, {
@@ -208,6 +232,25 @@ async function request<T>(
         'Invalid API key',
         'API key has expired',
       ];
+      // The gateway's other answers about the token that was sent. They do not
+      // sign the tab out here (AuthContext decides that from /auth/me), but
+      // like the ones above they mean a newer persisted token is worth a try.
+      // Not "Invalid token": the Bambu Cloud routes answer that about a pasted
+      // cloud token, which says nothing about the sign-in.
+      const rejectedTokenMessages = [
+        ...invalidTokenMessages,
+        'Token has been revoked',
+        'Token no longer valid',
+      ];
+      if (
+        sentToken &&
+        rejectedTokenMessages.some(m => message.includes(m)) &&
+        adoptNewerToken(sentToken)
+      ) {
+        // At most once per token: a rejected adopted token is the persisted
+        // one by then, so the retry finds nothing newer and falls through.
+        return request<T>(endpoint, options);
+      }
       if (invalidTokenMessages.some(m => message.includes(m))) {
         setAuthToken(null);
         // Notify AuthContext so the protected route guard re-evaluates and
