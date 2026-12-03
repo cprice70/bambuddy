@@ -305,6 +305,118 @@ describe('AuthContext', () => {
     });
   });
 
+  // Another tab signed in again with Remember Me while this one still holds the
+  // token it loaded with. The gateway's "Invalid token" (a token signed with a
+  // secret since replaced) is not one the API client retries, so the 401 from
+  // /auth/me reaches here.
+  describe('a rejected token and a newer persisted sign-in', () => {
+    let persisted: Record<string, string>;
+    let seenTokens: (string | null)[];
+    let valid: string[];
+
+    const me = {
+      id: 1,
+      username: 'admin',
+      role: 'admin',
+      is_active: true,
+      is_admin: true,
+      groups: [{ id: 1, name: 'Administrators' }],
+      permissions: [],
+      created_at: '2024-01-01T00:00:00Z',
+    };
+
+    beforeEach(() => {
+      persisted = {};
+      seenTokens = [];
+      valid = [];
+      vi.mocked(localStorage.getItem).mockImplementation((key: string) => persisted[key] ?? null);
+      vi.mocked(localStorage.setItem).mockImplementation((key: string, value: string) => {
+        persisted[key] = value;
+      });
+      vi.mocked(localStorage.removeItem).mockImplementation((key: string) => {
+        delete persisted[key];
+      });
+      server.use(
+        http.get('/api/v1/auth/status', () => HttpResponse.json({ auth_enabled: true, requires_setup: false })),
+        http.get('/api/v1/auth/me', ({ request }) => {
+          const token = request.headers.get('Authorization')?.replace('Bearer ', '') ?? null;
+          seenTokens.push(token);
+          if (token && valid.includes(token)) return HttpResponse.json(me);
+          return HttpResponse.json({ detail: 'Invalid token' }, { status: 401 });
+        })
+      );
+    });
+
+    afterEach(() => {
+      setAuthToken(null);
+      vi.mocked(localStorage.getItem).mockReset();
+      vi.mocked(localStorage.setItem).mockReset();
+      vi.mocked(localStorage.removeItem).mockReset();
+    });
+
+    it('signs in with the newer persisted token at first load', async () => {
+      valid = ['newer-token'];
+      setAuthToken('stale-token');
+      persisted['auth_token'] = 'newer-token';
+
+      const { result } = renderHook(() => useAuth(), { wrapper: createWrapper() });
+
+      await waitFor(() => expect(result.current.user).not.toBeNull());
+      expect(seenTokens).toEqual(['stale-token', 'newer-token']);
+      expect(getAuthToken()).toBe('newer-token');
+      expect(persisted['auth_token']).toBe('newer-token');
+    });
+
+    it('signs out at first load when the persisted token is rejected as well', async () => {
+      setAuthToken('stale-token');
+      persisted['auth_token'] = 'other-stale-token';
+
+      const { result } = renderHook(() => useAuth(), { wrapper: createWrapper() });
+
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      expect(result.current.user).toBeNull();
+      expect(seenTokens).toEqual(['stale-token', 'other-stale-token']);
+      expect(getAuthToken()).toBeNull();
+      expect(persisted['auth_token']).toBeUndefined();
+    });
+
+    it('stays signed in on a re-check with the newer persisted token', async () => {
+      valid = ['own-token'];
+      setAuthToken('own-token');
+      const { result } = renderHook(() => useAuth(), { wrapper: createWrapper() });
+      await waitFor(() => expect(result.current.user).not.toBeNull());
+      valid = ['newer-token'];
+      persisted['auth_token'] = 'newer-token';
+      seenTokens = [];
+
+      act(() => {
+        window.dispatchEvent(new CustomEvent('auth:recheck'));
+      });
+
+      await waitFor(() => expect(seenTokens).toEqual(['own-token', 'newer-token']));
+      expect(result.current.user).not.toBeNull();
+      expect(getAuthToken()).toBe('newer-token');
+      expect(persisted['auth_token']).toBe('newer-token');
+    });
+
+    it('signs out on a re-check when the persisted token is rejected as well', async () => {
+      valid = ['own-token'];
+      setAuthToken('own-token');
+      const { result } = renderHook(() => useAuth(), { wrapper: createWrapper() });
+      await waitFor(() => expect(result.current.user).not.toBeNull());
+      valid = [];
+      persisted['auth_token'] = 'other-stale-token';
+
+      act(() => {
+        window.dispatchEvent(new CustomEvent('auth:recheck'));
+      });
+
+      await waitFor(() => expect(result.current.user).toBeNull());
+      expect(getAuthToken()).toBeNull();
+      expect(persisted['auth_token']).toBeUndefined();
+    });
+  });
+
   describe('auth:expired event (#1698)', () => {
     beforeEach(() => {
       // authToken is a module-level variable initialised once at import time;

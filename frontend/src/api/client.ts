@@ -90,6 +90,15 @@ function adoptNewerToken(rejected: string): boolean {
   return true;
 }
 
+// For a caller that learned of the rejection itself (AuthContext, from a 401
+// on /auth/me that request() does not act on). Signs the tab out unless a
+// newer persisted token took the rejected one's place; returns whether one did.
+export function dropRejectedAuthToken(rejected: string | null): boolean {
+  if (rejected && adoptNewerToken(rejected)) return true;
+  setAuthToken(null);
+  return false;
+}
+
 // Query-param tokens for <img>/<video> src URLs, which can't carry an
 // Authorization header. There are two, and which one a URL takes is decided
 // by what the URL points at, not by convenience:
