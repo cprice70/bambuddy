@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, api, getAuthToken, setAuthToken } from '../api/client';
+import { ApiError, api, dropRejectedAuthToken, getAuthToken, setAuthToken } from '../api/client';
 import type { LoginResponse, Permission, TokenPersistence, UserResponse } from '../api/client';
 
 interface AuthContextType {
@@ -81,14 +81,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           let definitiveAuthFailure = false;
           const maxAttempts = 3;
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const sent = getAuthToken();
             try {
               currentUser = await api.getCurrentUser();
               break;
             } catch (err) {
               if (!mountedRef.current) return;
               // 401 invalid-token → genuinely logged out. `request()` has
-              // already cleared the token; stop retrying.
+              // already cleared the token; stop retrying. Unless another tab
+              // persisted a newer sign-in since this one loaded: that token
+              // is asked about next instead of being removed with this one.
               if (err instanceof ApiError && err.status === 401) {
+                if (dropRejectedAuthToken(sent)) continue;
                 definitiveAuthFailure = true;
                 break;
               }
@@ -169,6 +173,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(null);
       return true;
     }
+    const sent = getAuthToken();
     try {
       const currentUser = await api.getCurrentUser();
       if (mountedRef.current) {
@@ -190,10 +195,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // kiosk would otherwise need setting up again. Anything else: no
       // answer, keep.
       if (!(err instanceof ApiError) || (err.status !== 401 && err.status !== 403)) return false;
-      if (mountedRef.current) {
-        if (err.status === 401) setAuthToken(null);
-        setUser(null);
-      }
+      if (!mountedRef.current) return true;
+      // A newer sign-in persisted by another tab is not removed with this
+      // tab's token: it is asked about instead.
+      if (err.status === 401 && dropRejectedAuthToken(sent)) return recheckAuthStatus();
+      setUser(null);
       return true;
     }
   };
