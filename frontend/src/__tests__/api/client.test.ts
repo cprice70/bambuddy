@@ -2,7 +2,7 @@
  * Tests for the API client auth token handling.
  */
 
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import { setupServer } from 'msw/node';
 import { setAuthToken, getAuthToken, api, setMediaToken } from '../../api/client';
@@ -244,6 +244,132 @@ describe('API Client Auth Header', () => {
     // Generic 401s might be timing issues, not real expiries — must NOT redirect.
     expect(listener).not.toHaveBeenCalled();
     window.removeEventListener('auth:expired', listener);
+  });
+});
+
+// Another tab signed in again with Remember Me while this one still holds the
+// token it loaded with: this tab's rejection must not end that newer sign-in.
+describe('A rejected token and a newer persisted sign-in', () => {
+  let persisted: Record<string, string>;
+  let seenTokens: (string | null)[];
+
+  beforeEach(() => {
+    persisted = {};
+    seenTokens = [];
+    vi.mocked(localStorage.getItem).mockImplementation((key: string) => persisted[key] ?? null);
+    vi.mocked(localStorage.setItem).mockImplementation((key: string, value: string) => {
+      persisted[key] = value;
+    });
+    vi.mocked(localStorage.removeItem).mockImplementation((key: string) => {
+      delete persisted[key];
+    });
+  });
+
+  afterEach(() => {
+    vi.mocked(localStorage.getItem).mockReset();
+    vi.mocked(localStorage.setItem).mockReset();
+    vi.mocked(localStorage.removeItem).mockReset();
+  });
+
+  // Answers 200 to the tokens in `valid` and 401 with `detail` to any other.
+  const serve = (valid: string[], detail: string) =>
+    server.use(
+      http.get('/api/v1/settings/spoolman', ({ request }) => {
+        const token = request.headers.get('Authorization')?.replace('Bearer ', '') ?? null;
+        seenTokens.push(token);
+        if (token && valid.includes(token)) {
+          return HttpResponse.json({ spoolman_enabled: 'false', spoolman_url: '', spoolman_sync_mode: 'auto' });
+        }
+        return HttpResponse.json({ detail }, { status: 401 });
+      })
+    );
+
+  // This tab loaded with `own`; another tab has since persisted `newer`.
+  const staleTab = (own: string, newer: string) => {
+    setAuthToken(own);
+    persisted['auth_token'] = newer;
+  };
+
+  it('keeps the newer persisted token when this tab’s token has expired', async () => {
+    serve(['newer-token'], 'Token has expired');
+    staleTab('stale-token', 'newer-token');
+
+    await api.getSpoolmanSettings().catch(() => undefined);
+
+    expect(persisted['auth_token']).toBe('newer-token');
+  });
+
+  it('answers the request with the newer persisted token', async () => {
+    serve(['newer-token'], 'Token has expired');
+    staleTab('stale-token', 'newer-token');
+    const listener = vi.fn();
+    window.addEventListener('auth:expired', listener);
+
+    const result = await api.getSpoolmanSettings();
+
+    window.removeEventListener('auth:expired', listener);
+    expect(result.spoolman_enabled).toBe('false');
+    expect(seenTokens).toEqual(['stale-token', 'newer-token']);
+    expect(getAuthToken()).toBe('newer-token');
+    expect(sessionStorageMock.store['auth_token']).toBe('newer-token');
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it('switches to the newer persisted token when this tab’s token was revoked', async () => {
+    serve(['newer-token'], 'Token has been revoked');
+    staleTab('stale-token', 'newer-token');
+
+    await api.getSpoolmanSettings();
+
+    expect(seenTokens).toEqual(['stale-token', 'newer-token']);
+    expect(persisted['auth_token']).toBe('newer-token');
+  });
+
+  it('signs out when the persisted token is rejected as well', async () => {
+    serve([], 'Token has expired');
+    staleTab('stale-token', 'other-stale-token');
+    const listener = vi.fn();
+    window.addEventListener('auth:expired', listener);
+
+    await expect(api.getSpoolmanSettings()).rejects.toThrow('Token has expired');
+
+    window.removeEventListener('auth:expired', listener);
+    expect(seenTokens).toEqual(['stale-token', 'other-stale-token']);
+    expect(getAuthToken()).toBeNull();
+    expect(persisted['auth_token']).toBeUndefined();
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('signs out when the persisted token is the rejected one', async () => {
+    serve([], 'Token has expired');
+    setAuthToken('stale-token', 'persistent');
+
+    await expect(api.getSpoolmanSettings()).rejects.toThrow('Token has expired');
+
+    expect(seenTokens).toEqual(['stale-token']);
+    expect(getAuthToken()).toBeNull();
+    expect(persisted['auth_token']).toBeUndefined();
+  });
+
+  // The Bambu Cloud routes answer this about a pasted cloud token.
+  it('keeps this tab’s token on a 401 "Invalid token"', async () => {
+    serve([], 'Invalid token');
+    staleTab('own-token', 'newer-token');
+
+    await expect(api.getSpoolmanSettings()).rejects.toThrow('Invalid token');
+
+    expect(seenTokens).toEqual(['own-token']);
+    expect(getAuthToken()).toBe('own-token');
+  });
+
+  it('leaves the persisted token alone on a 401 that is not about the token', async () => {
+    serve([], 'Authentication required');
+    staleTab('own-token', 'newer-token');
+
+    await expect(api.getSpoolmanSettings()).rejects.toThrow('Authentication required');
+
+    expect(seenTokens).toEqual(['own-token']);
+    expect(getAuthToken()).toBe('own-token');
   });
 });
 
